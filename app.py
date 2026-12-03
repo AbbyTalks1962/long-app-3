@@ -495,23 +495,47 @@ def _beneish(current, previous):
             .115*depi - .172*sgai + 4.679*tata - .327*lvgi)
 
 def _history_scores(data):
+    """Calculate quality scores only from valid, chronologically comparable annual records.
+
+    JANalytics may contain blank or non-date fiscal-period fields.  Never sort raw
+    values (which can mix strings, None and timestamps); parse dates first and
+    discard records that do not have a usable fiscal year end.
+    """
     records = []
     for _, company in data.iterrows():
+        raw_history = company.get("AnnualHistory", "[]")
         try:
-            history = json.loads(company.get("AnnualHistory", "[]") or "[]")
-        except Exception:
+            history = json.loads(raw_history) if isinstance(raw_history, str) else raw_history
+        except (TypeError, ValueError, json.JSONDecodeError):
             history = []
-        history = sorted(history, key=lambda x: x.get("fye", ""))
-        for i in range(1, len(history)):
-            current, previous = history[i], history[i-1]
-            fye_c = pd.to_datetime(current.get("fye"), errors="coerce")
-            fye_p = pd.to_datetime(previous.get("fye"), errors="coerce")
-            if pd.isna(fye_c) or pd.isna(fye_p) or not 330 <= (fye_c-fye_p).days <= 400:
+        if isinstance(history, dict):
+            history = list(history.values())
+        if not isinstance(history, (list, tuple)):
+            continue
+
+        dated_history = []
+        for item in history:
+            if not isinstance(item, dict):
+                continue
+            fye = pd.to_datetime(item.get("fye"), errors="coerce", utc=True)
+            if pd.isna(fye):
+                continue
+            clean_item = dict(item)
+            clean_item["_parsed_fye"] = fye
+            dated_history.append(clean_item)
+        dated_history.sort(key=lambda item: item["_parsed_fye"])
+
+        for i in range(1, len(dated_history)):
+            current, previous = dated_history[i], dated_history[i-1]
+            fye_c, fye_p = current["_parsed_fye"], previous["_parsed_fye"]
+            day_gap = (fye_c - fye_p).days
+            if not 330 <= day_gap <= 400:
                 continue
             f_score, tests_ok = _piotroski(current, previous)
             records.append({
-                "Ticker": company["Ticker"], "Company": company.get("Company", company["Ticker"]),
-                "Sector": company.get("Sector", "Unclassified"), "FYE": fye_c,
+                "Ticker": company.get("Ticker"),
+                "Company": company.get("Company", company.get("Ticker")),
+                "Sector": company.get("Sector", "Unclassified"), "FYE": fye_c.tz_convert(None),
                 "F_Score": f_score, "F_Tests_Available": tests_ok,
                 "M_Score": _beneish(current, previous),
                 "EBIT": current.get("ebit"), "NetIncome": current.get("net_income"),

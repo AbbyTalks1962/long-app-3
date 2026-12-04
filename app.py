@@ -50,7 +50,7 @@ def _pick_column(frame, candidates):
     for candidate in candidates:
         key = _norm_col(candidate)
         for normalized, original in lookup.items():
-            if normalized.startswith(key) or key.startswith(normalized):
+            if normalized == key:
                 return original
     return None
 
@@ -196,7 +196,7 @@ def fetch_yahoo_prices(symbols):
         chunk = symbols[offset:offset+100]
         try:
             prices = yf.download(chunk, period="5d", interval="1d", auto_adjust=False,
-                                 progress=False, threads=False, group_by="column")
+                                 progress=False, threads=4, group_by="column")
             if prices is None or prices.empty:
                 continue
             if isinstance(prices.columns, pd.MultiIndex):
@@ -619,502 +619,188 @@ def run_integrated_backtest(data, years=3, top_n=25, min_f=7, max_m=-1.78,
     return periods, picks
 
 
-st.title("Equity Screening Lab")
-st.caption("Accounting-based stock screening · staged company analysis · final portfolio · BUY / SELL")
+# Educational research interface. Missing inputs are never scored as zero.
+METRICS = {
+ 'STA':('Scaled total accruals','Earnings minus operating cash flow, divided by assets.',False),
+ 'SNOA':('Scaled net operating assets','Estimated operating assets less operating liabilities, relative to assets.',False),
+ 'Z_Score':('Altman Z-score','Original manufacturing-company financial distress model; not appropriate for all industries.',True),
+ 'PMAN':('Probability of manipulation','Published manipulation probability model; requires additional historical inputs.',False),
+ 'PFD':('Probability of financial distress','Published distress probability model; requires additional historical market and accounting inputs.',False),
+ 'F_Score':('Piotroski F-score','Nine accounting tests of financial strength; all nine must be available.',True),
+ 'M_Score':('Beneish M-score','Eight-variable earnings manipulation indicator, not proof of fraud.',False),
+ 'GPA':('Gross profitability','Gross profit divided by assets.',True),
+ 'CFOA':('Cash flow on assets','Operating cash flow divided by assets.',True),
+ 'BTM':('Book-to-market','Book equity divided by market capitalization.',True),
+ 'PE':('Price-to-earnings','Market capitalization divided by positive annual earnings. Lower means cheaper relative to earnings.',False),
+ 'PB':('Price-to-book','Market capitalization divided by positive book equity.',False),
+ 'EnterpriseYield':('EBIT enterprise yield','Operating income divided by enterprise value.',True),
+ 'CFYield':('Operating cash flow yield','Operating cash flow divided by market capitalization.',True),
+ 'FCFYield':('Free cash flow yield','Operating cash flow less capital expenditure, divided by market capitalization.',True),
+ 'ROA':('Return on assets','Net income divided by assets.',True),
+ 'ROC':('Return on capital','EBIT divided by estimated debt plus equity less cash.',True),
+ 'GrossMargin':('Gross margin','Gross profit divided by revenue.',True),
+ 'RevenueGrowth':('Revenue growth','Annual revenue change.',True),
+ 'RevenueCAGR2Y':('Two-year revenue growth','Annualized revenue growth over two years.',True),
+ 'MS':('Margin stability','Book-specific multi-year margin stability; requires longer comparable history.',True),
+ 'MG':('Margin growth','Book-specific long-term margin growth; requires longer comparable history.',True),
+ 'MaxMargin':('Maximum margin rank','Higher percentile of margin stability and growth; requires both measures.',True),
+ 'LongTermProfitability':('Long-term profitability','Multi-year profitability measure; insufficient history in the snapshot.',True),
+}
+PERCENT = {'STA','SNOA','GPA','CFOA','BTM','EnterpriseYield','CFYield','FCFYield','ROA','ROC','GrossMargin','RevenueGrowth','RevenueCAGR2Y','PMAN','PFD'}
 
-strategy = st.radio("Choose a screening strategy", ["Long Strategy", "Short Strategy"], horizontal=True, index=0, help="Long screens for potentially undervalued, higher-quality companies. Short retains the original risk-focused screening workflow.")
+def enrich(d):
+    d=d.copy()
+    d['CFYield']=d.OperatingCashFlow/d.MarketCap.where(d.MarketCap>0)
+    d['FCFYield']=(d.OperatingCashFlow-d.CapitalExpenditures.abs())/d.MarketCap.where(d.MarketCap>0)
+    d['ROA']=d.NetIncome/d.TotalAssets.where(d.TotalAssets>0)
+    capital=d.TotalDebt+d.StockholdersEquity-d.CashAndEquivalents
+    d['ROC']=d.EBIT/capital.where(capital>0)
+    for k in METRICS:
+        if k not in d: d[k]=np.nan
+        d[k]=pd.to_numeric(d[k],errors='coerce').replace([np.inf,-np.inf],np.nan)
+    return d
 
+def rank_sample(d, keys, directions, weights, fraction, completeness=1.0):
+    x=d.copy(); keys=[k for k in keys if weights[k]>0]
+    if not keys: return x.iloc[:0].copy(), x.iloc[:0].copy()
+    values=x[keys].replace([np.inf,-np.inf],np.nan)
+    eligible=x.loc[values.notna().mean(axis=1)>=completeness].copy()
+    if eligible.empty: return eligible,eligible.copy()
+    ranks=pd.DataFrame({k:eligible[k].rank(pct=True,ascending=directions[k]) for k in keys})
+    # Missing values receive no score and are not silently rewarded.
+    eligible['Research score']=ranks.fillna(0).mul(pd.Series(weights)).sum(axis=1)/sum(weights[k] for k in keys)*100
+    eligible=eligible.sort_values(['Research score','Ticker'],ascending=[False,True])
+    return eligible,eligible.head(max(1,int(np.ceil(len(eligible)*fraction))))
+
+def glossary(short=False):
+    st.dataframe(pd.DataFrame([{'Ratio':v[0], 'Meaning':v[1], 'Preferred in this example':'Higher' if v[2]!=short else 'Lower'} for v in METRICS.values()]),hide_index=True,use_container_width=True)
+
+def show_table(d,keys):
+    cols=[k for k in ['Ticker','Company','Sector','Research score']+keys if k in d]
+    view=d[cols].rename(columns={k:METRICS[k][0] for k in keys})
+    st.dataframe(view,hide_index=True,use_container_width=True)
+    st.download_button('Download table (CSV)',view.to_csv(index=False),'research.csv',key='download_'+str(len(cols)))
+
+@st.cache_data(ttl=3600,show_spinner=False)
+def company_statements(ticker):
+    t=yf.Ticker(ticker.replace('.','-'))
+    out={}
+    for name,attr in [('Income statement','income_stmt'),('Balance sheet','balance_sheet'),('Cash flow statement','cashflow')]:
+        try: out[name]=getattr(t,attr)
+        except Exception: out[name]=pd.DataFrame()
+    return out
+
+st.title('Equity Screening Lab')
+st.caption('Explore accounting information and hypothetical investment strategies. Educational research only.')
 with st.sidebar:
-    st.header("Data settings")
-    price_limit = st.select_slider("Companies to look up for current prices", options=[500, 1000, 1500, 2500, 3500, 5000], value=1500,
-                                   help="The full JANalytics company universe and its SEC fundamentals are always loaded. This setting only limits Yahoo price lookups used for P/E, P/B and Enterprise Yield.")
-    if st.button("Refresh JANalytics + Yahoo data", use_container_width=True):
-        load_janalytics_universe.clear()
-        fetch_janalytics_dataset.clear()
-        fetch_yahoo_prices.clear()
-    st.caption("JANalytics supplies the full US-listed company universe and SEC fundamentals. Yahoo Finance supplies current and historical share prices only.")
-    if price_limit >= 2500:
-        st.info("A large price lookup can take several minutes and Yahoo may rate-limit some batches. Companies are never removed if a price is unavailable.")
-    if strategy == "Short Strategy":
-        st.divider()
-        st.header("Short-screen settings")
-        cuts = {1: st.slider("Stage 1 elimination (%)", 0, 50, 10, 5), 2: st.slider("Stage 2 elimination (%)", 0, 50, 10, 5), 3: st.slider("Stage 3 elimination (%)", 0, 50, 10, 5)}
-        st.divider()
-        st.subheader("Industry demeaning")
-        st.caption("When enabled, each ratio is adjusted by subtracting the average for its industry before companies are ranked.")
-        demean_flags = {
-            1: st.checkbox("Demean Stage 1 by industry", value=True, key="demean_stage1"),
-            2: st.checkbox("Demean Stage 2 by industry", value=False, key="demean_stage2"),
-            3: st.checkbox("Demean Stage 3 by industry", value=False, key="demean_stage3"),
-        }
-        st.divider()
-        st.subheader("Ratio weights")
-        weights = {}
-        for m in ["STA", "SNOA", "Z_Score", "RevenueGrowth", "RevenueCAGR2Y", "GrossMargin", "GPA", "BTM", "CFOA"]:
-            weights[m] = st.slider(f"{m} weight", 0.0, 5.0, 1.0, 0.25, key=f"w_{m}")
-
+    page=st.radio('Explore the app',['Short Strategy','Long Strategy','Individual Stock Analysis','Investing Basics'])
+    with st.expander('Data sources and coverage'):
+        price_limit=st.selectbox('Companies to request recent prices for',[0,100,500,1500,5000],index=1,help='All companies remain visible. More price requests take longer and may be rate limited.')
+        if st.button('Refresh source data'):
+            st.cache_data.clear(); st.rerun()
 try:
-    with st.spinner("Loading the full JANalytics company universe and retrieving current Yahoo prices…"):
-        data = fetch_janalytics_dataset(int(price_limit))
+    with st.spinner('Loading company information…'):
+        data=enrich(fetch_janalytics_dataset(price_limit))
 except Exception as e:
-    st.error("The JANalytics company dataset could not be loaded. Check your internet connection or try refreshing later.")
-    st.code(str(e))
-    st.markdown(f"JANalytics source: [{JANALYTICS_REPO}]({JANALYTICS_REPO})")
-    st.stop()
-
-st.caption(f"Fundamentals: [JANalytics SEC company dataset]({JANALYTICS_REPO}) · Current prices: [Yahoo Finance]({YAHOO_PRICE_SOURCE}) · {len(data):,} companies in the full universe · data cached for up to 12 hours")
-coverage_good = int(data["DataStatus"].eq("Good coverage").sum())
-coverage_partial = int(data["DataStatus"].eq("Partial coverage").sum())
-coverage_limited = int(data["DataStatus"].eq("Limited / no statement data").sum())
-summary_cols = st.columns(5)
-summary_cols[0].metric("Companies in universe", f"{len(data):,}")
-summary_cols[1].metric("Good SEC coverage", f"{coverage_good:,}")
-summary_cols[2].metric("Partial SEC coverage", f"{coverage_partial:,}")
-summary_cols[3].metric("Limited / no statements", f"{coverage_limited:,}")
-summary_cols[4].metric("Current prices available", f"{int(data['CurrentPrice'].notna().sum()):,}")
-
-# Calculate the supplied script's Piotroski and Beneish metrics from annual
-# yfinance statement history. Scores are unavailable unless the required inputs
-# are complete; the app does not silently replace missing financial data with zero.
-quality_history = _history_scores(data)
-if not quality_history.empty:
-    latest_quality = (quality_history.sort_values("FYE").groupby("Ticker").tail(1)
-                      [["Ticker", "F_Score", "F_Tests_Available", "M_Score", "FYE"]])
-    data = data.merge(latest_quality, on="Ticker", how="left")
+    st.error('The company data could not be loaded. Check the source connection and try refreshing.'); st.caption(str(e)); st.stop()
+st.caption(f'{len(data):,} companies · {data.CurrentPrice.notna().sum():,} recent prices · [SEC-derived JANalytics dataset]({JANALYTICS_REPO})')
+if page in ['Short Strategy','Long Strategy']:
+    short=page=='Short Strategy'
+    st.header(page)
+    st.write('Explore financial weakness and distress indicators in a hypothetical short screen.' if short else 'Explore financial quality and inexpensive valuations in a hypothetical long screen.')
+    if short: st.warning('Short selling can produce losses greater than the original investment. This is a research simulation, not a trading recommendation.')
+    available=[k for k in METRICS if data[k].notna().any()]
+    defaults=['STA','Z_Score','PMAN','F_Score','M_Score'] if short else ['BTM','STA','Z_Score','PE','F_Score','PMAN','EnterpriseYield','CFYield','GPA']
+    with st.sidebar:
+        st.subheader('1. Choose financial characteristics')
+        keys=st.multiselect('Ratios to compare',available,default=[k for k in defaults if k in available],format_func=lambda k:METRICS[k][0],key=page+'keys')
+        st.subheader('2. Choose sample size')
+        pct=st.slider('Percentage of eligible companies to highlight',1,50,15,key=page+'pct')
+        directions={k:METRICS[k][2]!=short for k in keys}; weights={k:1 for k in keys}
+        with st.expander('Advanced ranking and filters'):
+            coverage=st.slider('Minimum share of selected ratios available (%)',25,100,100,5,key=page+'coverage')/100
+            for k in keys:
+                directions[k]=st.radio(METRICS[k][0]+' — preferred direction',['Higher','Lower'],index=0 if directions[k] else 1,key=page+k+'dir')=='Higher'
+                weights[k]=st.slider(METRICS[k][0]+' — importance (0 = ignore)',0,5,1,key=page+k+'weight')
+            sectors=st.multiselect('Limit to sectors (optional)',sorted(data.Sector.unique()),key=page+'sector')
+    pool=data[data.Sector.isin(sectors)] if sectors else data
+    eligible,selected=rank_sample(pool,keys,directions,weights,pct/100,coverage)
+    overview,results,coverage_tab=st.tabs(['Overview and ratio guide','Screening results','Data availability'])
+    with overview:
+        a,b,c=st.columns(3); a.metric('Companies in scope',len(pool)); b.metric('Enough data to rank',len(eligible)); c.metric('Highlighted research sample',len(selected))
+        funnel=pd.DataFrame({'Stage':['Companies in scope','Enough data to rank','Highlighted sample'],'Companies':[len(pool),len(eligible),len(selected)]})
+        st.plotly_chart(px.bar(funnel,x='Companies',y='Stage',orientation='h',text='Companies',title='How many companies remain at each step?'),use_container_width=True)
+        st.caption('Companies with insufficient information remain in the universe but may not qualify for this ranking.')
+        glossary(short)
+    with results:
+        if selected.empty: st.info('No companies meet the current data requirements. Choose fewer ratios or request more prices.')
+        else:
+            st.subheader('Hypothetical research sample'); show_table(selected,keys)
+            counts=selected.Sector.value_counts().rename_axis('Sector').reset_index(name='Companies')
+            st.plotly_chart(px.bar(counts,x='Companies',y='Sector',color='Sector',color_discrete_map=sector_color_map(data.Sector),title='Which sectors appear in the sample?'),use_container_width=True)
+        with st.expander('All eligible companies'): st.dataframe(eligible[['Ticker','Company','Research score']+keys] if 'Research score' in eligible else eligible[['Ticker','Company']],hide_index=True)
+    with coverage_tab:
+        st.dataframe(pd.DataFrame([{'Ratio':v[0],'Companies with data':int(data[k].notna().sum()),'Coverage (%)':round(data[k].notna().mean()*100,1)} for k,v in METRICS.items()]),hide_index=True)
+        st.info('PMAN, PFD and long-history measures are not substituted with unrelated scores. Full F- and M-scores require consecutive complete statements; the current snapshot generally cannot supply them.')
+elif page=='Individual Stock Analysis':
+    st.header(page)
+    query=st.text_input('Search ticker or company name',placeholder='e.g. AAPL').strip()
+    if query:
+        matches=data[data.Ticker.str.contains(query,case=False,regex=False)|data.Company.str.contains(query,case=False,regex=False)]
+        if matches.empty: st.info('No matching company in the dataset.')
+        else:
+            ticker=st.selectbox('Choose company',matches.Ticker.tolist(),format_func=lambda t:t+' — '+matches.loc[matches.Ticker==t,'Company'].iloc[0]); row=matches[matches.Ticker==ticker].iloc[0]
+            st.subheader(row.Company+' ('+ticker+')'); st.caption(row.Sector+' · '+row.Industry)
+            a,b,c=st.columns(3); a.metric('Annual revenue (USD millions)',f'{row.TotalRevenue:,.1f}' if pd.notna(row.TotalRevenue) else 'Unavailable'); b.metric('Net income (USD millions)',f'{row.NetIncome:,.1f}' if pd.notna(row.NetIncome) else 'Unavailable'); c.metric('Recent share price',f'${row.CurrentPrice:,.2f}' if pd.notna(row.CurrentPrice) else 'Not loaded')
+            tabs=st.tabs(['Ratios','Financial statements','Source data','Price history'])
+            with tabs[0]:
+                st.dataframe(pd.DataFrame([{'Ratio':v[0],'Value':('Unavailable' if pd.isna(row[k]) else f'{row[k]:.2%}' if k in PERCENT else f'{row[k]:.3f}'),'Meaning':v[1]} for k,v in METRICS.items()]),hide_index=True,use_container_width=True)
+            with tabs[1]:
+                st.caption('JANalytics reported financial highlights, USD millions. Full annual statements are optional Yahoo supplemental data.')
+                for name,fields in [('Income statement',['TotalRevenue','GrossProfit','EBIT','NetIncome']),('Balance sheet',['TotalAssets','TotalLiabilities','StockholdersEquity','TotalDebt','CashAndEquivalents']),('Cash flow',['OperatingCashFlow','CapitalExpenditures'])]:
+                    st.write('**'+name+'**'); st.dataframe(pd.DataFrame({'Line item':fields,'USD millions':[row[k] for k in fields]}),hide_index=True)
+                if st.checkbox('Load supplemental annual statements from Yahoo Finance'):
+                    for name,frame in company_statements(ticker).items():
+                        st.write('**'+name+' (USD)**'); st.dataframe(frame) if not frame.empty else st.caption('Unavailable')
+            with tabs[2]: st.dataframe(row.drop(labels=['AnnualHistory'],errors='ignore').astype(str).rename('Reported value'))
+            with tabs[3]:
+                if st.button('Load three years of historical prices'):
+                    try:
+                        p=yf.Ticker(ticker.replace('.','-')).history(period='3y',auto_adjust=True)
+                        if p.empty: st.info('No price history returned.')
+                        else: st.line_chart(p.Close,y_label='Adjusted price (USD)',x_label='Date'); st.caption('Adjusted prices reflect splits and distributions; historical performance is not predictive.')
+                    except Exception: st.warning('Price history could not be loaded.')
 else:
-    data["F_Score"] = np.nan
-    data["F_Tests_Available"] = 0
-    data["M_Score"] = np.nan
-    data["FYE"] = pd.NaT
-
-with st.expander("Piotroski F-score, Beneish M-score and historical backtest", expanded=False):
-    st.write("This adds the fundamental-quality tests from your supplied screener.py. Piotroski F-score is calculated only when all nine tests are available; Beneish M-score requires all eight inputs.")
-    q1, q2, q3 = st.columns(3)
-    q1.metric("Companies with F-score", f"{int(data['F_Score'].notna().sum()):,}")
-    q2.metric("Companies with M-score", f"{int(data['M_Score'].notna().sum()):,}")
-    q3.metric("Historical company-years", f"{len(quality_history):,}")
-    quality_cols = ["Ticker", "Company", "Sector", "FYE", "F_Score", "F_Tests_Available", "M_Score"]
-    st.dataframe(data[[c for c in quality_cols if c in data]], use_container_width=True, hide_index=True)
-    st.download_button("Download Piotroski / Beneish scores",
-                       quality_history.to_csv(index=False).encode("utf-8"),
-                       "piotroski_beneish_scores.csv", "text/csv")
-    st.caption("F-score: nine Piotroski profitability, leverage/liquidity, dilution and operating-efficiency tests. M-score: eight-variable Beneish model; values above approximately -1.78 are commonly treated as a manipulation-risk flag, not proof of manipulation.")
-    st.markdown("**Quarterly backtest settings**")
-    bt1, bt2, bt3, bt4 = st.columns(4)
-    bt_years = bt1.select_slider("Price history (years)", options=[2, 3, 4, 5], value=3, key="fund_bt_years")
-    bt_top_n = bt2.number_input("Maximum holdings", min_value=5, max_value=100, value=25, step=5, key="fund_bt_topn")
-    bt_min_f = bt3.slider("Minimum F-score", 0, 9, 7, key="fund_bt_minf")
-    bt_max_m = bt4.number_input("Maximum M-score", value=-1.78, step=0.05, format="%.2f", key="fund_bt_maxm")
-    bt_lag = st.number_input("Reporting lag (days)", min_value=30, max_value=180, value=90, step=15, key="fund_bt_lag")
-    bt_cost = st.number_input("Transaction cost (basis points per rebalance)", min_value=0, max_value=100, value=10, step=5, key="fund_bt_cost")
-    if st.button("Run Piotroski / Beneish quarterly backtest", type="primary", key="run_fundamental_backtest"):
-        with st.spinner("Downloading historical Yahoo prices and constructing quarterly portfolios…"):
-            try:
-                bt_periods, bt_picks = run_integrated_backtest(
-                    data, years=int(bt_years), top_n=int(bt_top_n), min_f=int(bt_min_f),
-                    max_m=float(bt_max_m), lag_days=int(bt_lag), cost_bps=float(bt_cost))
-                for col in ["Strategy", "Benchmark"]:
-                    bt_periods[f"{col}_Growth"] = (1 + bt_periods[col]).cumprod()
-                strategy_cum = bt_periods["Strategy_Growth"].iloc[-1] - 1
-                benchmark_cum = bt_periods["Benchmark_Growth"].iloc[-1] - 1
-                days = (pd.to_datetime(bt_periods["End"].iloc[-1]) - pd.to_datetime(bt_periods["Start"].iloc[0])).days
-                strategy_cagr = (1 + strategy_cum) ** (365 / days) - 1 if days > 0 else np.nan
-                benchmark_cagr = (1 + benchmark_cum) ** (365 / days) - 1 if days > 0 else np.nan
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Strategy cumulative return", f"{strategy_cum:.1%}")
-                m2.metric("Benchmark cumulative return", f"{benchmark_cum:.1%}")
-                m3.metric("Strategy annualized return", f"{strategy_cagr:.1%}")
-                m4.metric("Quarterly periods", f"{len(bt_periods):,}")
-                chart_data = bt_periods.set_index("End")[["Strategy_Growth", "Benchmark_Growth"]]
-                chart_data.columns = ["Piotroski / Beneish strategy", "Equal-weight universe"]
-                st.line_chart(chart_data, use_container_width=True)
-                st.dataframe(bt_periods, use_container_width=True, hide_index=True)
-                st.download_button("Download backtest periods", bt_periods.to_csv(index=False).encode(),
-                                   "backtest_periods.csv", "text/csv")
-                if not bt_picks.empty:
-                    st.download_button("Download historical portfolio holdings", bt_picks.to_csv(index=False).encode(),
-                                       "backtest_picks.csv", "text/csv")
-                st.warning("This backtest uses the current JANalytics company universe, so delisted companies and historical universe membership are not fully represented. JANalytics annual data and Yahoo price history also have coverage limitations. Treat it as an educational historical simulation, not evidence that the strategy will outperform.")
-            except Exception as exc:
-                st.error(f"Backtest could not be completed: {exc}")
-
-if strategy == "Long Strategy":
-    st.header("Long Strategy · Value and quality screen")
-    st.write("This strategy first removes the highest-STA half of the universe, then ranks the remaining companies using valuation and quality measures. Lower P/E and P/B are preferred; higher Enterprise Yield, GPA and CFOA are preferred.")
-    lf1, lf2, lf3, lf4 = st.columns([1, 1, 1.2, 1])
-    long_sectors = sorted(data["Sector"].dropna().unique().tolist())
-    chosen_long_sectors = lf1.multiselect("Sector", long_sectors, default=long_sectors, key="long_sector_filter")
-    long_industries = sorted(data.loc[data["Sector"].isin(chosen_long_sectors), "Industry"].dropna().unique().tolist()) if chosen_long_sectors else []
-    chosen_long_industries = lf2.multiselect("Industry", long_industries, default=long_industries, key="long_industry_filter")
-    long_search = lf3.text_input("Company / ticker", placeholder="Search a name or ticker", key="long_company_search")
-    long_min_data = lf4.slider("Minimum data completeness (%)", 0, 100, 0, 10, key="long_min_completeness")
-    long_data = data[data["Sector"].isin(chosen_long_sectors) & data["Industry"].isin(chosen_long_industries)].copy()
-    if long_search.strip():
-        long_data = long_data[long_data["Company"].str.contains(long_search, case=False, na=False) | long_data["Ticker"].str.contains(long_search, case=False, na=False)]
-    long_data = long_data[pd.to_numeric(long_data["Data Completeness %"], errors="coerce").fillna(0) >= long_min_data]
-    l1, l2, l3 = st.columns(3)
-    sta_elimination = l1.slider("Eliminate highest STA (%)", 0, 90, 50, 5, help="Removes companies with the highest scaled total accruals. Missing STA values are excluded from this first-pass survivor group because they cannot be ranked reliably.")
-    shortlist_pct = l2.slider("Select top percentage", 5, 40, 15, 5)
-    demean_long = l3.checkbox("Rank valuation and quality relative to industry", value=False)
-    long_metrics = ["PE", "EnterpriseYield", "PB", "GPA", "CFOA"]
-    long_weights = {}
-    with st.expander("Adjust long-screen metric weights", expanded=False):
-        c = st.columns(len(long_metrics))
-        for i, metric in enumerate(long_metrics):
-            long_weights[metric] = c[i].slider(metric, 0.0, 5.0, 1.0, 0.25, key=f"long_weight_{metric}")
-    # Apply the same transparent rules in a reusable function so the ranking can be tested independently.
-    long_pool, selected, sta_unranked = run_long_screen(long_data, sta_elimination, shortlist_pct, demean_long, long_weights)
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Companies in universe", f"{len(data):,}")
-    k2.metric("Companies with STA", f"{len(long_data[long_data['STA'].notna()]):,}")
-    k3.metric("STA unavailable", f"{len(sta_unranked):,}")
-    k4.metric("Long shortlist", f"{len(selected):,}")
-    st.subheader("Long shortlist")
-    long_cols = ["Long_Rank", "Ticker", "Company", "Sector", "Industry", "STA", "PE", "EnterpriseYield", "PB", "GPA", "CFOA", "Long_Score", "Data Completeness %"]
-    st.dataframe(selected[[c for c in long_cols if c in selected]], use_container_width=True, hide_index=True)
-    st.download_button("Download long-screen results CSV", long_pool.to_csv(index=False).encode(), "long_strategy_screen.csv", "text/csv")
-    if not sta_unranked.empty:
-        with st.expander(f"Companies retained but not ranked because STA is unavailable ({len(sta_unranked)})"):
-            st.caption("These companies remain in the JANalytics universe. They cannot enter the STA elimination step because one or more required SEC financial inputs are unavailable.")
-            show_unranked = [c for c in ["Ticker", "Company", "Sector", "Industry", "NetIncome", "OperatingCashFlow", "TotalAssets", "FetchError", "DataStatus"] if c in sta_unranked]
-            st.dataframe(sta_unranked[show_unranked], use_container_width=True, hide_index=True)
-            st.download_button("Download companies missing STA", sta_unranked.to_csv(index=False).encode(), "companies_missing_sta.csv", "text/csv")
-    st.subheader("Data coverage")
-    coverage_metrics = ["STA", "PE", "EnterpriseYield", "PB", "GPA", "CFOA", "Z_Score", "SNOA", "RevenueGrowth", "GrossMargin"]
-    coverage = pd.DataFrame({"Metric": coverage_metrics, "Companies with data": [int(long_data[m].notna().sum()) for m in coverage_metrics], "Coverage (%)": [round(long_data[m].notna().mean()*100, 1) if len(long_data) else 0 for m in coverage_metrics]})
-    st.dataframe(coverage, use_container_width=True, hide_index=True)
-    errors = long_data[long_data.get("FetchError", pd.Series(index=long_data.index, dtype=object)).notna()]
-    if not errors.empty:
-        with st.expander(f"Company data retrieval issues ({len(errors)})"):
-            st.dataframe(errors[[c for c in ["Ticker", "Company", "FetchError"] if c in errors]], use_container_width=True, hide_index=True)
-
-    st.subheader("Historical price performance check")
-    st.caption("This checks how today's selected companies performed historically. It is not a point-in-time backtest: today's fundamentals and company list are applied retrospectively, so look-ahead and survivorship bias are possible.")
-    years_back = st.select_slider("Historical period", options=[1, 2, 3, 5], value=3)
-    if st.button("Run historical performance check", type="primary", disabled=selected.empty):
-        tickers = selected["Ticker"].dropna().astype(str).tolist()
-        if tickers:
-            with st.spinner("Downloading adjusted monthly prices for selected companies and SPY…"):
-                try:
-                    prices = yf.download(tickers=list(dict.fromkeys(tickers + ["SPY"])), period=f"{years_back}y", interval="1mo", auto_adjust=True, group_by="ticker", progress=False, threads=True)
-                    close = pd.DataFrame()
-                    if isinstance(prices.columns, pd.MultiIndex):
-                        for ticker in tickers + ["SPY"]:
-                            if ticker in prices.columns.get_level_values(0):
-                                sub = prices[ticker]
-                                if "Close" in sub: close[ticker] = sub["Close"]
-                    elif "Close" in prices:
-                        close[tickers[0]] = prices["Close"]
-                    monthly_returns = close.sort_index().pct_change().dropna(how="all")
-                    available = [t for t in tickers if t in monthly_returns.columns and monthly_returns[t].notna().any()]
-                    if not available:
-                        st.warning("Yahoo did not return usable historical prices for the selected companies.")
-                    else:
-                        portfolio_returns = monthly_returns[available].mean(axis=1, skipna=True).dropna()
-                        benchmark = monthly_returns["SPY"].reindex(portfolio_returns.index) if "SPY" in monthly_returns else pd.Series(dtype=float)
-                        growth = (1 + portfolio_returns).cumprod()
-                        portfolio_cagr = growth.iloc[-1] ** (12 / max(1, len(portfolio_returns))) - 1
-                        portfolio_vol = portfolio_returns.std() * np.sqrt(12)
-                        drawdown = growth / growth.cummax() - 1
-                        a, b, c = st.columns(3)
-                        a.metric("Equal-weight CAGR", f"{portfolio_cagr:.1%}")
-                        b.metric("Annualized volatility", f"{portfolio_vol:.1%}" if pd.notna(portfolio_vol) else "N/A")
-                        c.metric("Maximum drawdown", f"{drawdown.min():.1%}")
-                        chart = pd.DataFrame({"Selected companies": growth})
-                        if benchmark.notna().any(): chart["SPY benchmark"] = (1 + benchmark.fillna(0)).cumprod()
-                        st.line_chart(chart, use_container_width=True)
-                        st.caption(f"Price history available for {len(available)} of {len(tickers)} selected companies. Equal-weight monthly returns use available price observations; transaction costs, taxes and rebalancing costs are not included.")
-                        perf = pd.DataFrame({"Portfolio monthly return": portfolio_returns, "SPY monthly return": benchmark})
-                        st.download_button("Download monthly return series", perf.to_csv().encode(), "historical_performance.csv", "text/csv")
-                except Exception as exc:
-                    st.error(f"Historical price download failed: {exc}")
-    st.info("**Metric definitions:** STA = (net income − operating cash flow) ÷ total assets; P/E and P/B use current Yahoo share prices and JANalytics SEC fundamentals; Enterprise Yield = EBIT ÷ enterprise value; GPA = gross profit ÷ total assets; CFOA = operating cash flow ÷ total assets. A missing value is left blank and ranked last, never treated as zero. Enterprise Yield is an EBIT/EV yield, so a higher positive value indicates more operating earnings relative to enterprise value.")
-    st.warning("yfinance is an unofficial community library, and Yahoo data may be delayed, rate-limited or incomplete; statement labels vary by company. This educational screen is not a forecast or personalized investment advice.")
-    st.stop()
-
-st.subheader("Filter the company universe")
-f1, f2, f3, f4 = st.columns([1, 1, 1.25, 1])
-sector_values = sorted(data["Sector"].unique().tolist())
-selected_sectors = f1.multiselect("Sector", sector_values, default=sector_values)
-industry_values = sorted(data.loc[data["Sector"].isin(selected_sectors), "Industry"].unique().tolist()) if selected_sectors else []
-selected_industries = f2.multiselect("Industry", industry_values, default=industry_values)
-search = f3.text_input("Company / ticker", placeholder="Search a name or ticker")
-min_completeness = f4.slider("Minimum data completeness (%)", 0, 100, 0, 10, help="Filters out companies whose source-data completeness score is below this percentage. It measures how much data is available, not how financially strong the company is. Set to 0% to include companies regardless of completeness.")
-filtered = data[data["Sector"].isin(selected_sectors) & data["Industry"].isin(selected_industries)].copy()
-if search.strip():
-    filtered = filtered[filtered["Company"].str.contains(search, case=False, na=False) | filtered["Ticker"].str.contains(search, case=False, na=False)]
-if "Data Completeness %" in filtered:
-    filtered = filtered[pd.to_numeric(filtered["Data Completeness %"], errors="coerce").fillna(0) >= min_completeness]
-SECTOR_COLORS = sector_color_map(data["Sector"].dropna().unique())
-if filtered.empty:
-    st.warning("No companies match these filters. Widen your filters to continue.")
-    st.stop()
-
-stages, final, audit = run_screen(filtered, cuts, weights, demean_flags)
-s1, s2, s3 = stages[1], stages[2], stages[3]
-removed1 = int((s1.Status == 'Removed at Stage 1').sum())
-removed2 = int((s2.Status == 'Removed at Stage 2').sum())
-removed3 = int((s3.Status == 'Removed at Stage 3').sum())
-
-# The recommended portfolio is a ranked shortlist of companies that survived all stages.
-# It intentionally does not assign target investment weights.
-portfolio = final.copy()
-
-# Three clear top-level destinations: overview, full stage analysis, and portfolio actions.
-overview_tab, analysis_tab, recommendations_tab = st.tabs(["Overview", "Stage Analysis", "Buy / Sell Recommendations"])
-
-with overview_tab:
-    st.header("Screening overview")
-    st.caption("A snapshot of the selected company universe and the results of your current screening settings.")
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Companies screened", f"{len(filtered):,}", help="Companies matching the current sector, industry and completeness filters.", border=True)
-    k2.metric("After Stage 1", f"{max(0, len(s1) - removed1):,}", delta=f"−{removed1} removed" if removed1 else "No removals", help="Companies remaining after the safety screen.", border=True)
-    k3.metric("After Stage 2", f"{max(0, len(s2) - removed2):,}", delta=f"−{removed2} removed" if removed2 else "No removals", help="Companies remaining after the growth and margin screen.", border=True)
-    k4.metric("Recommended portfolio", f"{len(final):,}", delta=f"−{removed3} removed in Stage 3" if removed3 else "Final survivors", help="Companies that survived all three stages.", border=True)
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Sectors represented", f"{filtered['Sector'].nunique():,}", border=True)
-    m2.metric("Industries represented", f"{filtered['Industry'].nunique():,}", border=True)
-    valid_z = pd.to_numeric(final.get("Z_Score", pd.Series(dtype=float)), errors="coerce").dropna()
-    m3.metric("Average final Z-score", f"{valid_z.mean():.2f}" if len(valid_z) else "N/A", help="Mean of available estimated Z-scores among final survivors.", border=True)
-    left, right = st.columns([1.25, 1])
-    with left:
-        sector_chart = filtered.groupby("Sector", as_index=False).size().sort_values("size", ascending=False)
-        st.plotly_chart(px.bar(sector_chart, x="Sector", y="size", color="Sector", color_discrete_map=SECTOR_COLORS, title="Starting universe by sector", labels={"size": "Companies"}), use_container_width=True)
-    with right:
-        stage_summary = pd.DataFrame({"Stage": ["Starting universe", "After Stage 1", "After Stage 2", "Final portfolio"], "Companies": [len(filtered), max(0, len(s1)-removed1), max(0, len(s2)-removed2), len(final)]})
-        st.plotly_chart(px.line(stage_summary, x="Stage", y="Companies", markers=True, title="Companies remaining after each stage"), use_container_width=True)
-    st.subheader("Current top-ranked companies")
-    top_cols = ["Final_Rank", "Ticker", "Company", "Sector", "Industry", "FinalScore", "STA", "SNOA", "Z_Score", "GPA", "BTM", "CFOA"]
-    top_view = final[[c for c in top_cols if c in final]].head(20)
-    st.dataframe(style_sector_cells(top_view, SECTOR_COLORS), use_container_width=True, hide_index=True)
-    with st.expander("Browse the company database"):
-        show_cols = ["Ticker", "Company", "Sector", "Industry", "STA", "SNOA", "Z_Score", "RevenueGrowth", "RevenueCAGR2Y", "GrossMargin", "GPA", "BTM", "CFOA", "PE", "PB", "EnterpriseYield", "DataDate", "DataStatus", "FinancialFieldsAvailable"]
-        st.dataframe(data[[c for c in show_cols if c in data]], use_container_width=True, hide_index=True)
-        st.download_button("Download company database CSV", data.to_csv(index=False).encode(), "company_universe.csv", "text/csv", key="overview_download_database")
-        with st.expander("Underlying JANalytics SEC financial fields"):
-            raw_fields = [c for c in data.columns if c in ["NetIncome", "OperatingCashFlow", "GrossProfit", "TotalAssets", "StockholdersEquity", "TotalLiabilities", "CashAndEquivalents", "TotalDebt", "CurrentAssets", "CurrentLiabilities", "RetainedEarnings", "TotalRevenue", "CostOfRevenue", "SellingGeneralAdministrative", "CapitalExpenditures", "DepreciationAndAmortization"] or "_FY" in c]
-            raw_view = data[[c for c in ["Ticker", "Company"] + raw_fields if c in data.columns]]
-            st.dataframe(raw_view, use_container_width=True, hide_index=True)
-            st.download_button("Download underlying statement fields", raw_view.to_csv(index=False).encode(), "yahoo_statement_fields.csv", "text/csv")
-    st.info("**Data-method note:** Yahoo does not provide eight annual gross-margin observations for every company. Stage 2 therefore uses available one-year revenue growth, two-year revenue CAGR and gross margin as transparent proxies, rather than presenting them as seven-year MS/MG. The Z-score uses current market capitalization with available statement fields, so it is an estimate rather than a definitive standard Altman Z-score. Missing values are not fabricated.")
-
-with analysis_tab:
-    st.header("Stage analysis & recommended portfolio")
-    st.caption("Each stage ranks the surviving population again. The final portfolio is formed from companies that survive all three stages.")
-    st1_tab, st2_tab, st3_tab, portfolio_tab, audit_tab = st.tabs(["Stage 1 · Safety", "Stage 2 · Growth & margins", "Stage 3 · Profitability", "Recommended Portfolio", "Elimination Audit"])
-    with st1_tab:
-        st.markdown("""
-        ### What Stage 1 measures: safety and accounting quality
-        - **STA (scaled total accruals)** = (net income − operating cash flow) ÷ total assets. It compares accounting earnings with cash generated by operations. Higher values can mean earnings are less supported by cash, so **lower is preferred** in this screen.
-        - **SNOA (scaled net operating assets)** = [(total assets − cash) − (total liabilities − debt)] ÷ total assets. It estimates net operating assets relative to the asset base. Higher values can be associated with more accrual-heavy operating assets, so **lower is preferred** as a screening signal.
-        - **Estimated Altman Z-score** = 1.2 × working capital/assets + 1.4 × retained earnings/assets + 3.3 × operating income/assets + 0.6 × market capitalization/total liabilities + revenue/assets. **Higher is generally better**; a low score can indicate distress risk. This is an estimate based on current market capitalization and available statement fields, not a definitive standard Z-score.
-
-        Each metric is ranked in the preferred direction and combined using the selected weights. If industry demeaning is enabled, the metric is adjusted relative to its industry's average before ranking. The weakest composite ranks are eliminated. These ratios are screening signals, not proof of fraud or a guarantee of safety.
-        """)
-        st.caption("Industry demeaning is **ON** for Stage 1." if demean_flags[1] else "Industry demeaning is **OFF** for Stage 1; raw ratio values are ranked.")
-        if demean_flags[1] and len(s1):
-            preview = adjusted_values(s1, ["STA", "SNOA", "Z_Score"], True)
-            preview_cols = ["Ticker", "Industry", "STA", "STA_IndustryMean", "STA_Adj", "SNOA", "SNOA_IndustryMean", "SNOA_Adj", "Z_Score", "Z_Score_IndustryMean", "Z_Score_Adj"]
-            with st.expander("Check how Stage 1 demeaning changes the values"):
-                st.caption("Adjusted value = raw ratio − that industry's average. These adjusted values are what the rank calculations use.")
-                st.dataframe(preview[[c for c in preview_cols if c in preview]], use_container_width=True, hide_index=True)
-        cols = ["Stage1_CurrentRank", "Ticker", "Company", "Sector", "Industry", "STA", "SNOA", "Z_Score", "Stage1_Score", "Status"]
-        st.dataframe(style_sector_cells(s1[[c for c in cols if c in s1]], SECTOR_COLORS), use_container_width=True, hide_index=True)
-        st.download_button("Download Stage 1 results", s1.to_csv(index=False).encode(), "stage1_safety.csv", "text/csv")
-    with st2_tab:
-        st.markdown("""
-        ### What Stage 2 measures: growth and margins
-        - **One-year revenue growth** = the percentage change in revenue between the latest two available annual JANalytics financial data. Higher growth is preferred, although unusually high growth is not automatically sustainable.
-        - **Two-year revenue CAGR** = the compound annual revenue growth rate calculated from the latest and third-latest available JANalytics revenue figures. It summarizes the annualized growth pace across that period.
-        - **Gross margin** = gross profit ÷ revenue. It shows how much revenue remains after the direct costs of goods or services, before operating expenses. Higher margin is preferred in this screen, but margins differ by industry.
-
-        JANalytics does not provide consistent seven-year annual margin histories for every company, so this stage uses these clearly labelled shorter-horizon proxies rather than claiming to calculate seven-year MS/MG. These growth/margin metrics are ranked in the preferred direction and combined with the refreshed Stage 1 score; the weakest cumulative ranks are eliminated.
-        """)
-        st.caption("Industry demeaning is **ON** for Stage 2." if demean_flags[2] else "Industry demeaning is **OFF** for Stage 2; raw ratio values are ranked.")
-        if demean_flags[2] and len(s2):
-            preview = adjusted_values(s2, ["RevenueGrowth", "RevenueCAGR2Y", "GrossMargin"], True)
-            preview_cols = ["Ticker", "Industry", "RevenueGrowth", "RevenueGrowth_IndustryMean", "RevenueGrowth_Adj", "RevenueCAGR2Y", "RevenueCAGR2Y_IndustryMean", "RevenueCAGR2Y_Adj", "GrossMargin", "GrossMargin_IndustryMean", "GrossMargin_Adj"]
-            with st.expander("Check how Stage 2 demeaning changes the values"):
-                st.caption("Adjusted value = raw ratio − that industry's average. These adjusted values are what the rank calculations use.")
-                st.dataframe(preview[[c for c in preview_cols if c in preview]], use_container_width=True, hide_index=True)
-        cols = ["Ticker", "Company", "Sector", "Industry", "RevenueGrowth", "RevenueCAGR2Y", "GrossMargin", "Stage1_Score", "Stage2Metrics_Score", "Cumulative12", "Status"]
-        st.dataframe(style_sector_cells(s2[[c for c in cols if c in s2]], SECTOR_COLORS), use_container_width=True, hide_index=True)
-        st.download_button("Download Stage 2 results", s2.to_csv(index=False).encode(), "stage2_growth_margins.csv", "text/csv")
-    with st3_tab:
-        st.markdown("""
-        ### What Stage 3 measures: profitability, value and cash generation
-        - **GPA (gross profitability to assets)** = gross profit ÷ total assets. It measures gross profit generated per dollar of assets. Higher is preferred.
-        - **BTM (book-to-market)** = book shareholders' equity ÷ current market capitalization. A higher value can indicate that book equity is high relative to market capitalization, which this screen treats as a potential value signal. It is a simplified market-value measure; interpret it cautiously and consistently with your course's methodology.
-        - **CFOA (cash flow from operations to assets)** = operating cash flow ÷ total assets. It measures operating cash generated per dollar of assets. Higher is preferred.
-
-        The three ratios are ranked separately in the preferred direction, then combined using the selected weights. Missing observations are ranked last rather than replaced with zero. The final portfolio consists of the companies that survive all three stages.
-        """)
-        st.caption("Industry demeaning is **ON** for Stage 3." if demean_flags[3] else "Industry demeaning is **OFF** for Stage 3; raw ratio values are ranked.")
-        if demean_flags[3] and len(final):
-            preview = adjusted_values(final, ["GPA", "BTM", "CFOA"], True)
-            preview_cols = ["Ticker", "Industry", "GPA", "GPA_IndustryMean", "GPA_Adj", "BTM", "BTM_IndustryMean", "BTM_Adj", "CFOA", "CFOA_IndustryMean", "CFOA_Adj"]
-            with st.expander("Check how Stage 3 demeaning changes the values"):
-                st.caption("Adjusted value = raw ratio − that industry's average. These adjusted values are what the rank calculations use.")
-                st.dataframe(preview[[c for c in preview_cols if c in preview]], use_container_width=True, hide_index=True)
-        cols = ["Final_Rank", "Ticker", "Company", "Sector", "Industry", "GPA", "BTM", "CFOA", "Stage1_Score", "Stage2Metrics_Score", "Stage3_Score", "FinalScore", "Status"]
-        st.dataframe(style_sector_cells(final[[c for c in cols if c in final]], SECTOR_COLORS), use_container_width=True, hide_index=True)
-        st.download_button("Download final survivors", final.to_csv(index=False).encode(), "stage3_survivors.csv", "text/csv")
-    with portfolio_tab:
-        st.subheader("Recommended portfolio")
-        st.caption("This is a ranked shortlist of companies that survived all three screening stages. It does not assign investment amounts or target portfolio weights.")
-        if len(portfolio):
-            st.metric("Companies that passed all three stages", f"{len(portfolio):,}")
-            portfolio_cols = ["Final_Rank", "Ticker", "Company", "Sector", "Industry", "FinalScore", "STA", "SNOA", "Z_Score", "RevenueGrowth", "RevenueCAGR2Y", "GrossMargin", "GPA", "BTM", "CFOA"]
-            portfolio_view = portfolio[[c for c in portfolio_cols if c in portfolio]].sort_values("Final_Rank")
-            st.dataframe(style_sector_cells(portfolio_view, SECTOR_COLORS), use_container_width=True, hide_index=True)
-            st.download_button("Download recommended portfolio", portfolio.to_csv(index=False).encode(), "recommended_portfolio.csv", "text/csv")
-        else:
-            st.warning("No companies survived the current screening settings.")
-
-
-    with audit_tab:
-        if audit.empty:
-            st.write("No companies were eliminated under the current settings.")
-        else:
-            st.dataframe(audit, use_container_width=True, hide_index=True)
-            st.download_button("Download elimination audit", audit.to_csv(index=False).encode(), "elimination_audit.csv", "text/csv")
-with recommendations_tab:
-    st.header("Buy / Sell recommendations")
-    st.caption("SELL decisions focus on accrual-quality red flags. BUY decisions focus on profitability and value. Z-score is a separate financial-distress context flag, not a flipped BUY/SELL rule.")
-
-    with st.expander("Methodology: what makes a BUY or SELL?", expanded=True):
-        st.markdown("""
-        ### SELL: accrual-quality red flags
-        **STA** is calculated here as `(net income − operating cash flow) ÷ total assets`. A higher value means accounting earnings exceed operating cash flow by more relative to assets, which can be a warning sign about earnings quality. **SNOA** is calculated as `[(total assets − cash) − (total liabilities − debt)] ÷ total assets`; higher values indicate more net operating assets relative to the asset base. These are screening indicators, not proof of manipulation.
-
-        A company is flagged for an **accrual red flag** when either STA or SNOA is in the worst 20% of the current filtered portfolio, or when both measures are above their respective medians. The cut-off can be adjusted below. The Z-score does **not** by itself trigger SELL.
-
-        ### BUY: profitability and value ranks
-        **GPA** = gross profit ÷ total assets; higher is preferred because the company generates more gross profit per dollar of assets. **CFOA** = operating cash flow ÷ total assets; higher is preferred because operations generate more cash relative to assets. **BTM** = book equity ÷ market capitalization; higher is treated as a value signal in this screen, but it is an imperfect proxy and should be interpreted carefully.
-
-        BUY decisions use **only GPA, BTM and CFOA**. Each metric is ranked across the current final portfolio, with missing values placed last rather than replaced with zero. The profitability/value score is the average rank of these three metrics (rank 1 is best). A company receives BUY if its combined rank falls within the selected top percentile. STA and SNOA do not affect this BUY calculation.
-
-        ### SELL: accrual-quality red flags
-        **STA** is `(net income − operating cash flow) ÷ total assets`; a higher value can indicate that accounting earnings are less supported by operating cash. **SNOA** is `[(total assets − cash) − (total liabilities − debt)] ÷ total assets`; higher values are treated as an accrual-quality warning signal. These measures are screening indicators, not proof of manipulation. A company receives a SELL if it falls outside the selected BUY profitability/value threshold; the SELL explanation separately identifies when an STA/SNOA accrual flag is present. STA and SNOA do not change a company's BUY eligibility.
-        
-
-        ### Z-score: a separate risk check, not the recommendation switch
-        The app shows the estimated Altman Z-score and a separate review flag. A low Z-score may suggest financial distress and deserves investigation, but it does not automatically determine BUY or SELL. The estimate uses current market capitalization and available statement fields, so it may differ from a definitive standard-model result.
-
-        ### Other screening metrics and data quality
-        The overall survivor portfolio still reflects all three stages: STA, SNOA and estimated Z-score; Stage 2 revenue growth, two-year revenue CAGR and gross margin; and Stage 3 GPA, BTM and CFOA. JANalytics does not provide consistent seven-year margin histories for all companies, so Stage 2 uses explicitly labelled shorter-horizon proxies instead of claiming to calculate the requested seven-year MS/MG. Missing financial inputs remain missing; metric ranks put missing observations last. Companies without STA remain visible in the retrieved universe and are listed separately rather than silently disappearing from the app.
-        """)
-
-    if len(portfolio):
-        # Signals are intentionally NOT a simple inversion of Z-score or the overall composite.
-        signal_controls_1, signal_controls_2 = st.columns(2)
-        buy_pct = signal_controls_1.slider("BUY: top percentile of profitability/value ranks", 5, 80, 40, 5, key="buy_threshold")
-        accrual_cut = signal_controls_2.slider("Accrual red-flag threshold (worst percentile)", 10, 40, 20, 5, key="accrual_flag_threshold")
-
-        recs = portfolio.copy().sort_values(["Final_Rank", "Ticker"]).reset_index(drop=True)
-        # Build directional metric ranks independently of the full screening score.
-        for metric in ["STA", "SNOA"]:
-            vals = pd.to_numeric(recs[metric], errors="coerce")
-            # For accrual flags, larger values are worse; percentile is 0..100.
-            recs[f"{metric}_BadPct"] = vals.rank(method="average", pct=True) * 100
-        sta_bad = recs["STA_BadPct"] >= (100 - accrual_cut)
-        snoa_bad = recs["SNOA_BadPct"] >= (100 - accrual_cut)
-        both_above_median = (pd.to_numeric(recs["STA"], errors="coerce") > pd.to_numeric(recs["STA"], errors="coerce").median()) & (pd.to_numeric(recs["SNOA"], errors="coerce") > pd.to_numeric(recs["SNOA"], errors="coerce").median())
-        recs["Accrual_Red_Flag"] = (sta_bad | snoa_bad | both_above_median).fillna(False)
-
-        # Higher GPA, BTM and CFOA are preferred for the BUY-side profitability/value score.
-        value_profit_rank_cols = []
-        for metric in ["GPA", "BTM", "CFOA"]:
-            vals = pd.to_numeric(recs[metric], errors="coerce")
-            rank_col = f"{metric}_GoodRank"
-            # Missing values are explicitly ranked last.
-            recs[rank_col] = vals.rank(method="average", ascending=False, na_option="bottom")
-            recs.loc[vals.isna(), rank_col] = len(recs) + 1
-            value_profit_rank_cols.append(rank_col)
-        recs["Profitability_Value_Score"] = recs[value_profit_rank_cols].mean(axis=1)
-        recs["Profitability_Value_Rank"] = recs["Profitability_Value_Score"].rank(method="min", ascending=True)
-        recs["Strong_Profitability_Value"] = recs["Profitability_Value_Rank"] <= max(1, int(np.ceil(len(recs) * buy_pct / 100)))
-
-        # BUY eligibility is determined ONLY by GPA, BTM and CFOA. STA/SNOA are
-        # used to explain SELL-side accrual warnings, never to override a BUY.
-        recs["Signal"] = np.where(recs["Strong_Profitability_Value"], "BUY", "SELL")
-        recs["Recommendation_Reason"] = np.select(
-            [recs["Strong_Profitability_Value"], recs["Accrual_Red_Flag"]],
-            ["BUY: qualifies on combined GPA, BTM and CFOA ranks; STA/SNOA do not affect BUY eligibility.", "SELL: outside the selected BUY profitability/value threshold; also has an STA/SNOA accrual-quality flag."],
-            default="SELL: does not meet the selected GPA, BTM and CFOA BUY threshold."
-        )
-        recs["Z_Score_Review_Flag"] = np.where(pd.to_numeric(recs["Z_Score"], errors="coerce").lt(1.81), "Review: low estimated Z-score", "")
-
-        buy_count = int((recs["Signal"] == "BUY").sum())
-        sell_count = int((recs["Signal"] == "SELL").sum())
-        red_flag_count = int(recs["Accrual_Red_Flag"].sum())
-        a, b, c, d = st.columns(4)
-        a.metric("BUY recommendations", f"{buy_count:,}", help="Qualifies based only on the combined GPA, BTM and CFOA rank. STA/SNOA do not affect BUY eligibility.", border=True)
-        b.metric("SELL recommendations", f"{sell_count:,}", help="Companies outside the selected GPA/BTM/CFOA BUY threshold; accrual flags are shown separately as context.", border=True)
-        c.metric("Accrual red flags", f"{red_flag_count:,}", help="Flagged from STA and/or SNOA relative to the current final portfolio.", border=True)
-        d.metric("Low Z-score review flags", f"{int(recs['Z_Score_Review_Flag'].ne('').sum()):,}", help="Separate review flag only; Z-score does not directly decide BUY/SELL.", border=True)
-
-        signal_chart = recs["Signal"].value_counts().reindex(["BUY", "SELL"], fill_value=0).rename_axis("Signal").reset_index(name="Companies")
-        st.plotly_chart(px.bar(signal_chart, x="Signal", y="Companies", color="Signal", color_discrete_map={"BUY": "#2E8B57", "SELL": "#C94C4C"}, title="BUY / SELL recommendations"), use_container_width=True)
-
-        def build_case(row, signal):
-            pieces = []
-            def fmt(metric, pct=False):
-                v = pd.to_numeric(pd.Series([row.get(metric)]), errors="coerce").iloc[0]
-                if pd.isna(v): return f"{metric}: unavailable"
-                return f"{metric}: {v:.1%}" if pct else f"{metric}: {v:.3f}"
-            if signal == "BUY":
-                pieces.append(f"Profitability/value rank {int(row['Profitability_Value_Rank'])} of {len(recs)}")
-                pieces.append(fmt("GPA")); pieces.append(fmt("BTM")); pieces.append(fmt("CFOA"))
+    st.header('Investing Basics')
+    learn,examples,test=st.tabs(['Learn the concepts','Example strategies','Historical strategy laboratory'])
+    with learn:
+        st.write('A long position gains when its price rises; a short position gains when its price falls, before costs. Short positions can have unlimited losses. Value research compares prices with financial fundamentals. Diversification can reduce company-specific risk but cannot eliminate losses.')
+        glossary()
+    with examples:
+        st.dataframe(pd.DataFrame([('Deep value','High book-to-market and enterprise yield'),('Quality','High gross profitability and low accruals'),('Financial weakness','High accruals and low financial health'),('Cash flow value','High cash flow yield and cash flow on assets')],columns=['Example','Characteristics']),hide_index=True)
+    with test:
+        st.warning('Only about three years of partial annual financial history may be available. Past performance does not predict future results. Current-universe survivorship bias and incomplete historical filing dates limit this exercise.')
+        st.write('A valid historical test must use only financial statements known at the time. The current JANalytics snapshot does not provide complete point-in-time records for the full ratio set. Instead, this laboratory demonstrates historical price outcomes for a user-selected sample without pretending that current ratios were known in the past.')
+        st.caption('Retrospective price illustration — not a valid predictive strategy backtest.')
+        choices=[k for k in METRICS if data[k].notna().any()]
+        keys=st.multiselect('Current characteristics for the illustrative sample',choices,default=['STA'] if 'STA' in choices else [],format_func=lambda k:METRICS[k][0])
+        side=st.radio('Hypothetical position',['Long','Short'],horizontal=True)
+        pct=st.slider('Sample percentage',1,50,10)
+        years=st.slider('Historical price window (years)',1,3,3)
+        limit=st.slider('Maximum sample companies to illustrate',5,50,20)
+        if st.button('Run historical price illustration'):
+            _,sample=rank_sample(data,keys,{k:METRICS[k][2]!=(side=='Short') for k in keys},{k:1 for k in keys},pct/100)
+            symbols=sample.Ticker.head(limit).tolist()
+            if not symbols: st.info('No eligible sample.')
             else:
-                if bool(row["Accrual_Red_Flag"]):
-                    flagged = []
-                    if bool(sta_bad.loc[row.name]): flagged.append("STA is in the high-accrual tail")
-                    if bool(snoa_bad.loc[row.name]): flagged.append("SNOA is in the high-accrual tail")
-                    if bool(both_above_median.loc[row.name]): flagged.append("both STA and SNOA exceed their medians")
-                    pieces.extend(flagged or ["STA/SNOA accrual-quality flag"])
-                else:
-                    pieces.append(f"Profitability/value rank {int(row['Profitability_Value_Rank'])} of {len(recs)} does not meet the BUY threshold")
-                    pieces.append(fmt("GPA")); pieces.append(fmt("BTM")); pieces.append(fmt("CFOA"))
-            z = pd.to_numeric(pd.Series([row.get("Z_Score")]), errors="coerce").iloc[0]
-            if pd.notna(z): pieces.append(f"estimated Z-score {z:.2f}" + (" (separate distress review flag)" if z < 1.81 else " (no low-Z review flag)"))
-            if pd.isna(row.get("STA")) or pd.isna(row.get("SNOA")) or pd.isna(row.get("GPA")) or pd.isna(row.get("BTM")) or pd.isna(row.get("CFOA")):
-                pieces.append("some key inputs are missing; interpret cautiously")
-            return "; ".join(pieces) + "."
-
-        st.subheader("Written investment cases")
-        buy_cases = recs[recs["Signal"] == "BUY"].sort_values("Profitability_Value_Rank").head(5)
-        sell_cases = recs[recs["Signal"] == "SELL"].copy()
-        sell_cases["_priority"] = sell_cases["Accrual_Red_Flag"].astype(int)
-        sell_cases = sell_cases.sort_values(["_priority", "STA_BadPct", "SNOA_BadPct", "Profitability_Value_Rank"], ascending=[False, False, False, False]).head(5)
-        case_col1, case_col2 = st.columns(2)
-        with case_col1:
-            st.markdown("#### Top BUY cases")
-            if buy_cases.empty:
-                st.info("No companies currently fall within the selected BUY percentile. Increase the BUY threshold or review the filters.")
-            for _, row in buy_cases.iterrows():
-                with st.container(border=True):
-                    st.markdown(f"**{row['Ticker']} — {row['Company']}**")
-                    st.caption(f"{row['Sector']} · {row['Industry']}")
-                    st.write(build_case(row, "BUY"))
-        with case_col2:
-            st.markdown("#### Top SELL cases")
-            if sell_cases.empty:
-                st.info("No SELL cases in the current filtered portfolio.")
-            for _, row in sell_cases.iterrows():
-                with st.container(border=True):
-                    st.markdown(f"**{row['Ticker']} — {row['Company']}**")
-                    st.caption(f"{row['Sector']} · {row['Industry']}")
-                    st.write(build_case(row, "SELL"))
-
-        st.subheader("Company-level recommendations")
-        recommendation_cols = ["Signal", "Recommendation_Reason", "Final_Rank", "Profitability_Value_Rank", "Ticker", "Company", "Sector", "Industry", "FinalScore", "STA", "SNOA", "Accrual_Red_Flag", "Z_Score", "Z_Score_Review_Flag", "RevenueGrowth", "RevenueCAGR2Y", "GrossMargin", "GPA", "BTM", "CFOA"]
-        recommendation_view = recs[[c for c in recommendation_cols if c in recs]]
-        st.dataframe(style_sector_cells(recommendation_view, SECTOR_COLORS), use_container_width=True, hide_index=True)
-        st.download_button("Download BUY / SELL recommendations", recs.to_csv(index=False).encode(), "buy_sell_recommendations.csv", "text/csv")
-        st.caption("Filters above apply before screening and recommendations, so changing sector, industry, search or completeness changes the companies being ranked and flagged. BUY/SELL labels are educational screening outputs, not predictions of future returns.")
-    else:
-        st.warning("No companies survived the screening process, so there are no portfolio recommendations to display.")
-
-st.caption("Sources: JANalytics SEC company dataset and Yahoo Finance prices. Financial fields may be blank when SEC filings do not provide comparable data. This educational tool does not provide personalized investment advice.")
+                try:
+                    p=yf.download(symbols+['SPY'],period=f'{years}y',auto_adjust=True,progress=False,threads=4)['Close']
+                    if isinstance(p,pd.Series): p=p.to_frame()
+                    p=p.dropna(axis=1,how='all').sort_index(); usable=[k for k in symbols if k in p and pd.notna(p[k].iloc[0]) and pd.notna(p[k].iloc[-1])]
+                    if not usable: st.info('No complete price series for the selected sample.')
+                    else:
+                        normalized=p[usable]/p[usable].iloc[0]; value=normalized.mean(axis=1,skipna=False); value=2-value if side=='Short' else value
+                        result=pd.DataFrame({'Illustrative sample':value*100})
+                        if 'SPY' in p and pd.notna(p.SPY.iloc[0]): result['S&P 500 ETF benchmark']=p.SPY/p.SPY.iloc[0]*100
+                        st.line_chart(result,y_label='Value of hypothetical $100',x_label='Date'); st.caption(f'{len(usable)} complete price series of {len(symbols)} requested. Fixed initial equal allocation; excludes trading and borrowing costs, margin calls and delisted companies. Selection uses current information, so look-ahead bias is unavoidable.')
+                except Exception as e: st.warning('Historical prices unavailable. Try a smaller sample.'); st.caption(str(e))
